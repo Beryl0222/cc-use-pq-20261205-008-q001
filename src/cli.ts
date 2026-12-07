@@ -16,7 +16,8 @@ import { conflictGroups,statusChanges,uncertainty } from './analysis/conflicts.j
 import { benchmark,documentAt,labels } from './analysis/bench.js';
 import { compareWording,justify } from './analysis/wording.js';
 import { id,integer,list,order,requireInput } from './text/spans.js';
-import type { Scope } from './meaning/scope.js';
+import { scopeKey,type Scope } from './meaning/scope.js';
+import { readPassage } from './meaning/extract.js';
 
 const table={
   search:'--data FILE --known UTC --term TEXT [--limit N --road ID --direction ID --asserted]',
@@ -30,6 +31,7 @@ const table={
   passages:'--data FILE --known UTC --term TEXT [--limit N]',
   'safe-copy':'--data FILE --road ID --direction ID --from UTC --to UTC --known UTC [--lane N --vehicle ID --offset N]',
   extract:'--data FILE [--doc ID]',
+  passage:'--data FILE --doc ID',
   aliases:'--data FILE [--doc ID --term TEXT]',
   wording:'--data FILE --doc ID',
   explain:'--data FILE --claim ID',
@@ -184,6 +186,43 @@ export function execute(argv:string[]) {
   }
   if(name==='extract') return c.args.doc===undefined?analysis.extracted:
     analysis.extracted.find(item=>item.source===c.doc(input).id);
+  if(name==='passage') {
+    const target=c.doc(input);
+    const {extraction,plan}=readPassage(target,input.lexicon);
+    const byUnit=new Map<number,typeof extraction.claims>();
+    for(const claim of extraction.claims) {
+      const rows=byUnit.get(claim.unit)??[];
+      rows.push(claim);
+      byUnit.set(claim.unit,rows);
+    }
+    return {
+      document:target.id,
+      clauses:plan.clauses.length,
+      frames:plan.frames.map(frame=>({
+        clause:frame.clauseIndex,kind:frame.kind,source:frame.source,
+        road:frame.slot.road?.id??null,
+        direction:frame.slot.direction?.id??null,
+        directions:frame.slot.directions.map(row=>row.id).sort(order),
+        lanes:frame.slot.lanes,vehicles:frame.slot.vehicles,
+        period:frame.time?.period??null,timeIssue:frame.time?.issue??null,
+        evidence:frame.slot.evidence,
+      })),
+      units:plan.units.map(unit=>({
+        seq:unit.seq,clause:unit.clauseIndex,carved:unit.carved,raw:unit.part.span,
+        frame:unit.frame?{road:unit.frame.road?.id??null,
+          direction:unit.frame.direction?.id??null,
+          directions:unit.frame.directions.map(row=>row.id).sort(order),
+          lanes:unit.frame.lanes,vehicles:unit.frame.vehicles}:null,
+        post:unit.post?{clause:unit.post.clauseIndex,kind:unit.post.kind,text:unit.post.text,span:unit.post.span}:null,
+        claims:(byUnit.get(unit.seq)??[]).map(claim=>({
+          id:claim.id,scope:scopeKey(claim.scope),state:claim.state,modality:claim.modality,
+          period:{from:claim.period.from,to:claim.period.to,mode:claim.period.mode},
+          trigger:claim.trigger.text,triggerSpan:claim.trigger,scopeEvidence:claim.scopeEvidence,
+        })),
+      })),
+      issues:extraction.issues,
+    };
+  }
   if(name==='explain') return analysis.ledger.evidence(c.need('claim'));
   if(name==='sources') return analysis.ledger.origins.ancestry(c.doc(input).id);
   if(name==='survey') {

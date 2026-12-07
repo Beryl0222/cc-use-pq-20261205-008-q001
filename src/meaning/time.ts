@@ -44,6 +44,42 @@ function clocks(text:string):Clock[] {
   }));
 }
 
+export function parseClocks(text:string):Clock[] {
+  return clocks(text);
+}
+
+/**
+ * 通告开头框架里写出的共享有效时段。start/end 只在原文确实给出对应时钟时非空，
+ * 避免把“单个起时 + 默认时长”的推算端点当成共享右端去覆盖各分句。
+ */
+export interface TimeFrame {
+  period:Period;
+  start:number|null;
+  end:number|null;
+  issue:TimeIssue|null;
+}
+
+export function readTimeFrame(doc:Normalized,part:Clause,source:Document,defaultHours:number):TimeFrame {
+  const fallback=periodFor(doc,part,source,defaultHours);
+  if(fallback.issue) {
+    return {period:{from:source.published,to:new Date(Date.parse(source.published)+defaultHours*hour).toISOString(),
+      mode:'default',evidence:[]},start:null,end:null,issue:fallback.issue};
+  }
+  const found=clocks(part.text);
+  let start:number|null=null,end:number|null=null;
+  if(found.length===2) {
+    start=Date.parse(fallback.period.from);
+    end=Date.parse(fallback.period.to);
+  } else if(found.length===1) {
+    const only=found[0];
+    const before=part.text.slice(0,only.from),after=part.text.slice(only.to);
+    const until=/(?:截至|直到|至|到)\s*$/u.test(before) || /^\s*(?:前|止)/u.test(after);
+    if(until) end=Date.parse(fallback.period.to);
+    else start=Date.parse(fallback.period.from);
+  }
+  return {period:fallback.period,start,end,issue:null};
+}
+
 function datePart(clock:Clock,localDay:number):number|null {
   if(clock.date?.includes('-')) {
     const parse=Date.parse(clock.date+'T00:00:00.000Z');
@@ -123,6 +159,83 @@ export function periodFor(doc:Normalized,part:Clause,source:Document,defaultHour
   }
   if(end<=start || end-start>96*hour) return fail('invalid-time');
   return {period:{from:new Date(start).toISOString(),to:new Date(end).toISOString(),mode,evidence},issue:null};
+}
+
+/**
+ * 分句时间解析，支持通告框架的共享时段：
+ * - 分句自带两个时钟（完整区间）时完全以分句为准；
+ * - 分句只有一个时钟时，按“起/止”方向覆盖共享区间的对应端点（恢复时间改晚只动起点）；
+ * - 分句没有时钟时继承框架时段；
+ * - 没有框架时与 periodFor 的默认工作期限一致。
+ * 共享时间只能补给实际带触发词、属于该框架的片段，由调用方保证。
+ */
+export function periodForUnit(doc:Normalized,part:Clause,source:Document,defaultHours:number,
+  frame:TimeFrame|null):TimeResolution {
+  const fail=(reason:TimeIssue['reason']):TimeResolution=>({period:null,issue:{reason,evidence:part.span}});
+  const published=Date.parse(source.published);
+  const localDay=Math.floor((published+source.offset*min)/day)*day;
+  const found=clocks(part.text);
+  if(found.length>2) return fail('ambiguous-time');
+  const durations=[...part.text.matchAll(durationPattern)];
+  const evidence=found.map(clock=>span(doc,part.from+clock.from,part.from+clock.to));
+  const frameStart=frame?.start??null;
+  const frameEnd=frame?.end??null;
+  let start=published,end=published+defaultHours*hour,mode:Period['mode']='default';
+  let frameEvidence:Span[]=[];
+  if(found.length===2) {
+    const [first,second]=found;
+    const between=part.text.slice(first.to,second.from);
+    if(!/^\s*(?:至|到|—|–|-|~)\s*$/u.test(between) || durations.length) return fail('ambiguous-time');
+    const a=value(first,localDay,source.offset);
+    if(a===null) return fail('invalid-time');
+    const firstDate=datePart(first,localDay)!;
+    const b=value(second,second.date||second.prefix?localDay:firstDate,source.offset);
+    if(b===null) return fail('invalid-time');
+    if(b<=a && !second.prefix && !second.date) return fail('ambiguous-time');
+    start=a;end=b;mode='explicit';
+  } else if(found.length===1) {
+    const only=found[0];
+    const evaluated=value(only,localDay,source.offset);
+    if(evaluated===null) return fail('invalid-time');
+    const before=part.text.slice(0,only.from);
+    const after=part.text.slice(only.to);
+    const until=/(?:截至|直到|至|到)\s*$/u.test(before) || /^\s*(?:前|止)/u.test(after);
+    const begun=/^\s*(?:起|开始|后|即)/u.test(after) || /(?:自|从)\s*$/u.test(before);
+    if(until && begun) return fail('ambiguous-time');
+    if(until) {
+      end=evaluated;
+      // 只有框架明确写出的起点才覆盖左端点；否则沿用发布时刻起算的默认行为。
+      if(frameStart!==null) start=frameStart;
+    } else {
+      start=evaluated;
+      // 恢复时间改晚只动起点：框架有明确右端（如共享区间 22:00）时沿用，
+      // 框架没有显式右端时按分句起时加默认工作期限。
+      if(frameEnd!==null) end=frameEnd;
+      else end=start+defaultHours*hour;
+    }
+    mode='explicit';
+    if(frame) frameEvidence=frame.period.evidence;
+  } else if(frame) {
+    start=Date.parse(frame.period.from);
+    end=Date.parse(frame.period.to);
+    mode=frame.period.mode;
+    frameEvidence=frame.period.evidence;
+  }
+  if(durations.length) {
+    if(durations.length!==1 || found.length===2 || /小时后|分钟后/u.test(durations[0][0])) return fail('ambiguous-time');
+    const entry=durations[0], millis=Number(entry[1])*(entry[2]==='小时'?hour:min);
+    if(!millis) return fail('invalid-time');
+    end=start+millis;
+    evidence.push(span(doc,part.from+entry.index!,part.from+entry.index!+entry[0].length));
+    mode='explicit';
+  }
+  if(unresolved.test(part.text) || (!found.length && /明天|明日|昨日|昨天|次日|上午|下午|傍晚|凌晨/u.test(part.text))) {
+    return fail('unsupported-relative-time');
+  }
+  if(end<=start || end-start>96*hour) return fail('invalid-time');
+  const allEvidence=[...evidence,...frameEvidence].filter((item,index,arr)=>
+    arr.findIndex(row=>row.start===item.start&&row.end===item.end)===index);
+  return {period:{from:new Date(start).toISOString(),to:new Date(end).toISOString(),mode,evidence:allEvidence},issue:null};
 }
 
 export function intersect(a:Pick<Period,'from'|'to'>,b:Pick<Period,'from'|'to'>) {
